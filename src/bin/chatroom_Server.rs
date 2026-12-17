@@ -1,21 +1,17 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::sync::mpsc::Sender;
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use rustls::pki_types::{
-    CertificateDer,
-    PrivateKeyDer,
-    pem::PemObject,
-};
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, split,};
+use tokio_rustls::{TlsAcceptor,server::TlsStream,};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject,};
 
 pub const PORT: u16 = 3500;
 
-type Clients = Arc<Mutex<HashMap<usize, (String, Sender<String>)>>>;
+type Clients = Arc<Mutex<HashMap<usize, (String, UnboundedSender<String>)>>>;
 
 const JOINED_STATUS: u16 = 100;
 const IN_USE_STATUS: u16 = 101;
@@ -35,51 +31,55 @@ const INVALID_RECIPIENT_USERNAME: u16 = 403;
 
 const ERROR_STATUS: u16 = 500;
 
-fn main() {
-//The default port.
+#[tokio::main]
+async fn main() {
     let tls_config = match load_tls_config() {
-        Ok(config) => config,
-        Err(e) => {
-            eprintln!("Failed to configure TLS: {e}");
+        Ok(config) => config, Err(e) => {
+            eprintln!("Failed to load TLS configuration: {e}");
             return;
         }
     };
 
-    let listener = match TcpListener::bind(("0.0.0.0", PORT)) {
-        Ok(listener) => listener,
-        Err(e) => {
-            eprintln!("{ERROR_STATUS} Failed to bind: {e}");
+    let acceptor = TlsAcceptor::from(tls_config);
+
+    let listener = match TcpListener::bind(("0.0.0.0", PORT)).await {
+        Ok(listener) => listener, Err(e) => {
+            eprintln!("Failed to bind: {e}");
             return;
         }
     };
 
-    println!("Server is listening on port {PORT}");
+    println!("TLS chatroom listening on port {PORT}");
 
     let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
-    let client_counter = Arc::new(AtomicUsize::new(0));
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(client) => {
-                let client_id = client_counter.fetch_add(1, Ordering::SeqCst);
-                let clients_clone = Arc::clone(&clients);
-                let config_clone = Arc::clone(&tls_config);
+    let client_counter = AtomicUsize::new(0);
 
-                thread::spawn(move || {
-                    let connection = match ServerConnection::new(config_clone) {
-                        Ok(connection) => connection,
-                        Err(e) => {
-                            eprintln!("TLS connection error: {e}");
-                            return;
-                        }
-                    };
-
-                    let tls_stream = StreamOwned::new(connection, client);
-                    handle_client(client_id, tls_stream, clients_clone);
-                });
+    loop {
+        let (stream, address) = match listener.accept().await {
+            Ok(result) => result, Err(e) => {
+                eprintln!("Connection error: {e}");
+                continue;
             }
-            Err(e) => eprintln!("{ERROR_STATUS} Connection error: {e}");
-        }
+        };
+
+        println!("Incoming connection from {address}");
+
+        let client_id = client_counter.fetch_add(1, Ordering::SeqCst);
+
+        let clients_clone = Arc::clone(&clients);
+
+        let acceptor_clone = acceptor.clone();
+
+        tokio::spawn(async move {
+            let tls_stream = match acceptor_clone.accept(stream).await{ 
+                Ok(stream) => stream, Err(e) => {
+                    eprintln!("TLS handshake failed: {e}");
+                    return;
+                }
+            };
+            handle_client(client_id, tls_stream, clients_clone).await;
+        });
     }
 } // end of main
 
@@ -88,21 +88,36 @@ fn is_valid_username(username: &str) -> bool {
                         username.chars().all(|c| { c.is_ascii_alphanumeric()})
 } // end of is_valid_username
 
-fn handle_client (
+
+async fn handle_client (
     client_id: usize,
-    stream: StreamOwned<ServerConnection, TcpStream>,
+    stream: TlsStream<TcpStream>,
     clients: Clients
 ) {
     // create the buffer reader
-    let mut reader = BufReader::new(stream);
-    let mut message = String::new();
+    let (read_half, mut write_half) = split(stream);
+    let mut reader = BufReader::new(read_half);
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let mut joined = false;
+    let mut message = String::new();
 
+    let writer_task = tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if let Err(e) = write_half.write_all(format!("{message}\n").as_bytes()).await {
+                eprintln!("{ERROR_STATUS} Failed to send message: {e}");
+                break;
+            }
+        }
+
+        if let Err(e) = write_half.shutdown().await {
+            eprintln!("TLS shutdown error: {e}");
+        }
+    });
     // continously recive client messages
     loop {
             message.clear();
 
-            match reader.read_line(&mut message) {
+            match reader.read_line(&mut message).await{
                 Ok(bytes) if bytes > 0 => {
                     let message = message.trim_end_matches(
                         &['\r','\n'][..]
@@ -114,24 +129,24 @@ fn handle_client (
                             let username = username.trim();
                             if username.is_empty()
                             {
-                                if let Err(r) = writeln!(reader.get_ref(), "{MISSING_OR_EMPTY_STATUS}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                                if tx.send(MISSING_OR_EMPTY_STATUS.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
                                     break;
                                 }
                                 continue;
                             }
 
                             if username.len() > 16{
-                                if let Err(r) = writeln!(reader.get_ref(), "{TOO_LONG_STATUS}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                                if tx.send(TOO_LONG_STATUS.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
                                     break;
                                 }
                                 continue;
                             }
 
                             if !is_valid_username(username) && !username.is_empty(){
-                                if let Err(r) = writeln!(reader.get_ref(), "{INVALID_CHARACTER_STATUS}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                                if tx.send(INVALID_CHARACTER_STATUS.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
                                     break;
                                 }
                                 continue;
@@ -141,32 +156,20 @@ fn handle_client (
 
                             if clients_lock.values().any(|(name, _) | name == username)
                             {
-                                if let Err(r) = writeln!(reader.get_ref(), "{IN_USE_STATUS}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                                if tx.send(IN_USE_STATUS.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
                                     break;
                                 }
                                 continue;
-                                
                             }
 
-                            if let Err(r) = writeln!(reader.get_ref(), "{JOINED_STATUS}"){
-                                eprintln!("{ERROR_STATUS} Failed to send message: {r}");
-                                continue;            
-                            }
-
-                            let write_stream = match reader.get_ref().try_clone()
-                            {
-                                Ok(stream) => stream,
-
-                                Err(e) => {
-                                    eprintln!("{ERROR_STATUS} Failed to clone socket: {e}");
-                                    break;
-                                }
-                            };
-
-                            clients_lock.insert(client_id, (username.to_string(), write_stream));
-
+                            clients_lock.insert(client_id, (username.to_string(), tx.clone()));
                             joined = true;
+
+                            if tx.send(JOINED_STATUS.to_string()).is_err(){
+                                eprintln!("{ERROR_STATUS} Failed to send message");
+                                break;            
+                            }
 
                             let notification = format!("JOINED {username}");
                             println!("\nCurrent members connected: ");
@@ -181,87 +184,94 @@ fn handle_client (
                         } // end of if !joined
 
                         else {
-                            if let Err(r) = writeln!(reader.get_ref(), "{MISSING_OR_EMPTY_STATUS}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                            if tx.send(MISSING_OR_EMPTY_STATUS.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
+                                    break;
                                 }
-                            break;
                         }
+                        continue;
                     }
 
                     else if message == "EXIT" {
                         println!("\nClient {client_id} requested to leave.");
-                        if let Err(r) = writeln!(reader.get_ref(), "{EXITED_STATUS}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                        if tx.send(EXITED_STATUS.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
+                                    break;
                                 }
                         break;
                     }
 
                     else if let Some(text) = message.strip_prefix("PUBLIC ") {
                         //println!("RAW MESSAGE: {:?}", message);
-                        if message.strip_prefix("PUBLIC ").expect("REASON").chars().count() > 1000{
-                            if let Err(r) = writeln!(reader.get_ref(), "{PUBLIC_MESSAGE_TOO_LONG}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                        if text.chars().count() > 1000{
+                            if tx.send(PUBLIC_MESSAGE_TOO_LONG.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
                                     break;
                                 }
                                 continue;
                         }
-                        else{
-                            if let Err(r) = writeln!(reader.get_ref(), "{PUBLIC_MESSAGE_ACCEPTED}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
-                                    break;
-                                }
+    
+                        if tx.send(PUBLIC_MESSAGE_ACCEPTED.to_string()).is_err(){
+                                eprintln!("{ERROR_STATUS} Failed to send message");
+                                break;
                         }
 
+                        let sender_name = {
+                            let clients_lock = clients.lock().unwrap();
 
-                        let clients_lock = clients.lock().unwrap();
+                            clients_lock.get(&client_id).map(|(username, _)| username.clone())
+                        };
 
-                        if let Some((username, _)) = clients_lock.get(&client_id) {
+                        if let Some(username) = sender_name {
                             let notification = format!("PUBLIC {username}: {text}");
-                            drop(clients_lock);
+
                             broadcast_message(&notification, &clients);
-                            println!("\n{notification}");
+
+                            println!("{notification}");
                         }
+                            
+                        
                     }
 
                     else if let Some(remaining) = message.strip_prefix("PRIVATE "){
-                        if message.strip_prefix("PRIVATE ").expect("REASON").chars().count() > 1000{
-                            if let Err(r) = writeln!(reader.get_ref(), "{PRIVATE_MESSAGE_TOO_LONG}"){
-                                    eprintln!("{ERROR_STATUS} Failed to send message: {r}");
+                        if remaining.chars().count() > 1000{
+                            if tx.send(PRIVATE_MESSAGE_TOO_LONG.to_string()).is_err(){
+                                    eprintln!("{ERROR_STATUS} Failed to send message");
                                     break;
                                 }
                                 continue;
                         }
-                        
-                        let clients_lock = clients.lock().unwrap();
+
                         let mut parts = remaining.splitn(2, ' ');
 
-                        let recipient = match parts.next() {
-                            Some(name) => name, 
-                            None => continue
-                        };
+                        let recipient = parts.next().unwrap_or("");
 
-                        let text = match parts.next() {
-                            Some(text) => text,
-                            None => continue
-                        };
+                        let text = parts.next().unwrap_or("");
 
-                        if let Some((sender, _)) = clients_lock.get(&client_id) {
-                            let sender_name = sender.clone();
+                        let sender_name = {
+                            let clients_lock = clients.lock().unwrap();
+                            clients_lock.get(&client_id).map(|(username, _)| username.clone())
+                        }; 
 
-                            drop(clients_lock);
 
-                            private_message(
+                        if let Some(sender_name) = sender_name {
+                            let status = private_message(
                                 &sender_name,
-                                reader.get_mut(),
                                 recipient,
                                 text,
                                 &clients,
                             );
 
-                            println!(
-                                "[PRIVATE] {sender_name} {text}"
-                            );
+                            if tx.send(status.to_string()).is_err() {
+                                break;
+                            }
+
+                            if status == PRIVATE_MESSAGE_ACCEPTED {
+                                println!("[PRIVATE] {sender_name} -> {recipient}:{text}");
+                            }
+
                         }
+                        
                     }
 
                     else {
@@ -279,97 +289,83 @@ fn handle_client (
                     break;
                 }
             }
-        }
-        let mut clients_lock = clients.lock().unwrap();
+        }//end of the loop
 
-        if let Some((username, _)) = clients_lock.remove(&client_id) {
-            let notification = format!(
-                "LEFT {username}"
-            );
-            println!("\n{notification}");
-            
-            println!("\nUpdated membership:");
+        let notification = {
 
-            for(_, (name, _)) in clients_lock.iter() {
+            let mut clients_lock = clients.lock().unwrap();
+
+            if let Some((username, _)) = clients_lock.remove(&client_id) {
+
+                println!("\nLEFT {username}");
+
+                println!("\nUpdated membership:");
+
+            for (_, (name, _)) in clients_lock.iter() {
                 println!("- {name}");
             }
 
-            drop(clients_lock);
-            broadcast_message(&notification, &clients);
+            Some(format!("LEFT {username}"))
+
+        } else {
+            None
         }
-    } //end of handle client
+    };
+
+    // The mutex has now been released.
+
+    if let Some(notification) = notification {
+        broadcast_message(&notification, &clients);
+    }
+
+    // Close the outgoing channel after queued messages.
+    drop(tx);
+
+    // Wait for the writer task to finish.
+    if let Err(e) = writer_task.await {
+        eprintln!("Writer task failed: {e}");
+    }
+} //end of handle client
 
 fn broadcast_message(message: &str, clients: &Clients) {
     let clients_lock = clients.lock().unwrap();
 
-    for(client_id, (username, stream)) in clients_lock.iter_mut() {
-        if let Err(e) = sender.send(message.to_string()) {
-            eprintln!("{ERROR_STATUS} Failed to send message to {username}(ID {client_id}): {e}");
+    for(client_id, (username, sender)) in clients_lock.iter() {
+        if sender.send(message.to_string()).is_err() {
+            eprintln!("{ERROR_STATUS} Failed to queue message to {username}(ID {client_id})");
         }
     }
 }// end of brodcast funciton
 
 fn private_message(
     sender: &str,
-    sender_stream: &mut TcpStream,
     recipient: &str,
     text: &str,
     clients: &Clients
-){
-    let mut clients_lock = clients.lock().unwrap();
-    let mut found = false;
+) -> u16{
+    if recipient.is_empty() || recipient.len() > 16 || !is_valid_username(recipient){
+        return INVALID_RECIPIENT_USERNAME;
+    }
 
-    for(_, (username, stream)) in clients_lock.iter_mut() {
+    let clients_lock = clients.lock().unwrap();
+
+    for(_, (username, sender_channel)) in clients_lock.iter() {
         if username == recipient {
-            found = true;
             let message = format!(
                 "PRIVATE {sender}: {text}"
             );
 
-            if let Err(e) = writeln!(stream, "{message}") {
-                eprintln!(
-                    "{ERROR_STATUS} Failed to send private message to {recipient}: {e}"
-                );
-                return;
-            }
+            return match sender_channel.send(message) {
+                Ok(_) => PRIVATE_MESSAGE_ACCEPTED,
+                Err(e) => {
+                    eprintln!("{ERROR_STATUS} Failed to queue private message: {e}");
+                    ERROR_STATUS
+                }
 
-            let _ = writeln!(
-                sender_stream,
-                "{PRIVATE_MESSAGE_ACCEPTED}"
-            );
-
-            return;
+            };
         }
     }
-
-    if !found {
-        if let Err(r) = writeln!(sender_stream, "{USERNAME_NOT_FOUND}"){
-            eprintln!("{ERROR_STATUS} Failed to send message: {r}");
-            }
-            return;
-        }
-
-    if recipient.is_empty()
-        {
-            if let Err(r) = writeln!(sender_stream, "{INVALID_RECIPIENT_USERNAME}"){
-                eprintln!("{ERROR_STATUS} Failed to send message: {r}");
-            }
-            return;
-        }
-
-    if recipient.len() > 16{
-        if let Err(r) = writeln!(sender_stream, "{INVALID_RECIPIENT_USERNAME}"){
-            eprintln!("{ERROR_STATUS} Failed to send message: {r}");
-        }
-        return;
-    }
-
-    if !is_valid_username(recipient){
-        if let Err(r) = writeln!(sender_stream, "{INVALID_RECIPIENT_USERNAME}"){
-            eprintln!("{ERROR_STATUS} Failed to send message: {r}");
-        }
-        return;
-    }
+        return USERNAME_NOT_FOUND
 }//end of private_message function
 
 fn load_tls_config() -> Result<Arc<ServerConfig>, Box<dyn std::error::Error>> {
